@@ -22,3 +22,7 @@ xdg-desktop-portal-luminous
 xdg-desktop-portal-termfilechooser-hunkyburrito-git
 fvs2
 bottles
+btop-git
+nvim-lazy
+soulseekqt
+universal-android-debloater
