@@ -1,0 +1,1046 @@
+diff --git a/declare.c b/declare.c
+index b1d4a50..a45e10a 100644
+--- a/declare.c
++++ b/declare.c
+@@ -51,6 +51,7 @@
+ #include "monitor.h"
+ #include "widget.h"
+ #include "window.h"
++#include "input_method.h"
+ #include "xwayland.h"
+ #include "common/buffer.h"
+ #include "common/lualib.h"
+@@ -880,6 +881,17 @@ hit_accept(void *user, const struct render_node_view *v, double sx, double sy)
+ 			type == LayerShell ? (void *)l : (void *)c, surface, sub_x, sub_y };
+ 		return true;
+ 	}
++	case DECLARE_KIND_INPUT_POPUP: {
++		InputPopup *p = obj;
++		if (!p->focused_surface || !p->popup_surface->surface->mapped)
++			return false;
++		surface = wlr_surface_surface_at(p->popup_surface->surface, sx, sy,
++			&sub_x, &sub_y);
++		if (!surface)
++			return false;
++		*out = (struct declare_hit) { kind, p, surface, sub_x, sub_y };
++		return true;
++	}
+ 	case DECLARE_KIND_LOCK: {
+ 		struct wlr_session_lock_surface_v1 *ls = obj;
+ 
+@@ -3698,6 +3710,35 @@ declare_walk(Monitor *m, struct node *n, const struct walk_path *path)
+ 		declare_popup(p, parent);
+ 		break;
+ 	}
++	case DECLARE_KIND_INPUT_POPUP: {
++		InputPopup *p = n->owner;
++		struct wlr_surface *surface = p->popup_surface->surface;
++		if (!p->focused_surface || !surface->mapped) return;
++		const char *role = n->parent->owner_kind == DECLARE_KIND_POPUP ? "popup"
++			: n->parent->owner_kind == DECLARE_KIND_LAYER ? "layer.surface" : "SURFACE";
++		const struct declare_record *parent = node_record(n->parent, role);
++		if (!parent) return;
++		struct wlr_box origin = {0};
++		struct wlr_xdg_surface *xdg = wlr_xdg_surface_try_from_wlr_surface(p->focused_surface);
++		if (n->parent->owner_kind == DECLARE_KIND_CLIENT && xdg) origin = xdg->geometry;
++		uint64_t handle = node_handle(n);
++		Clay_ElementDeclaration e = {
++			.layout.sizing = { CLAY_SIZING_FIXED(surface->current.width),
++				CLAY_SIZING_FIXED(surface->current.height) },
++			.floating = {
++				.attachTo = CLAY_ATTACH_TO_ELEMENT_WITH_ID,
++				.parentId = parent->id,
++				.offset = { p->x - origin.x, p->y - origin.y },
++				.zIndex = layer_band[LAYER_OVERLAY],
++				.pointerCaptureMode = CLAY_POINTER_CAPTURE_MODE_PASSTHROUGH,
++			},
++			.custom.customData = (void *)(uintptr_t)handle,
++			.userData = leaf_userdata(handle, 1.0f),
++		};
++		declare_leaf("input-popup", handle, DECLARE_SRC_PROTOCOL, DECLARE_SRC_PROTOCOL,
++			Clay__HashStringWithOffset(CLAY_STRING("input-popup"), (uint32_t)handle, 0), &e);
++		break;
++	}
+ 	case DECLARE_KIND_DRAG:
+ 		declare_drag_icon(m);
+ 		break;
+@@ -5052,6 +5093,7 @@ static const char *const kind_names[] = {
+ 	[DECLARE_KIND_CURSOR] = "cursor",
+ 	[DECLARE_KIND_SCREEN] = "screen",
+ 	[DECLARE_KIND_UI_BOX] = "ui.box",
++	[DECLARE_KIND_INPUT_POPUP] = "input-popup",
+ };
+ 
+ /* The object a handle names, bare: the record line puts its role before it
+@@ -5109,6 +5151,9 @@ dump_object(buffer_t *buf, uint64_t handle)
+ 			: c ? client_get_appid(c) : "-");
+ 		break;
+ 	}
++	case DECLARE_KIND_INPUT_POPUP:
++		buffer_adds(buf, "input-method");
++		break;
+ 	case DECLARE_KIND_TITLEBAR:
+ 		buffer_adds(buf, client_get_appid(((drawable_t *)object)->owner.client));
+ 		break;
+diff --git a/input.c b/input.c
+index 7d18a2e..4c0a10b 100644
+--- a/input.c
++++ b/input.c
+@@ -63,8 +63,10 @@
+ #include "objects/signal.h"
+ #include "event.h"
+ #include "xkb.h"
++#include <wlr/types/wlr_input_method_v2.h>
+ #include <wlr/types/wlr_virtual_keyboard_v1.h>
+ #include <wlr/types/wlr_virtual_pointer_v1.h>
++#include "input_method.h"
+ 
+ /* macros */
+ #define CLEANMASK(mask) (mask & ~WLR_MODIFIER_CAPS & ~WLR_MODIFIER_MOD2)
+@@ -1262,6 +1264,7 @@ keypress(struct wl_listener *listener, void *data)
+ 	int handled = 0;
+ 	uint32_t mods;
+ 	xkb_keysym_t base_sym;
++	struct wlr_input_method_keyboard_grab_v2 *kb_grab;
+ 	/* This event is raised when a key is pressed or released. */
+ 	KeyboardGroup *group = wl_container_of(listener, group, key);
+ 	struct wlr_keyboard_key_event *event = data;
+@@ -1345,6 +1348,16 @@ keypress(struct wl_listener *listener, void *data)
+ 	if (some_is_lua_locked())
+ 		return;
+ 
++	/* An input method holding the keyboard grab consumes what the compositor
++	 * did not. Checked after keybindings so bindings still win over the IME. */
++	if ((kb_grab = input_method_get_keyboard_grab(group))) {
++		wlr_input_method_keyboard_grab_v2_set_keyboard(kb_grab,
++				&group->wlr_group->keyboard);
++		wlr_input_method_keyboard_grab_v2_send_key(kb_grab,
++				event->time_msec, event->keycode, event->state);
++		return;
++	}
++
+ 	wlr_seat_set_keyboard(seat, &group->wlr_group->keyboard);
+ 	/* Pass unhandled keycodes along to the client. */
+ 	wlr_seat_keyboard_notify_key(seat, event->time_msec,
+@@ -1358,11 +1371,21 @@ keypressmod(struct wl_listener *listener, void *data)
+ 	 * pressed. We simply communicate this to the client. */
+ 	KeyboardGroup *group = wl_container_of(listener, group, modifiers);
+ 	xkb_layout_index_t current_group;
+-
+-	wlr_seat_set_keyboard(seat, &group->wlr_group->keyboard);
+-	/* Send modifiers to the client. */
+-	wlr_seat_keyboard_notify_modifiers(seat,
+-			&group->wlr_group->keyboard.modifiers);
++	struct wlr_input_method_keyboard_grab_v2 *kb_grab;
++
++	/* Modifiers follow the keys: while an input method holds the grab they go
++	 * to the IME rather than the focused client. */
++	if ((kb_grab = input_method_get_keyboard_grab(group))) {
++		wlr_input_method_keyboard_grab_v2_set_keyboard(kb_grab,
++				&group->wlr_group->keyboard);
++		wlr_input_method_keyboard_grab_v2_send_modifiers(kb_grab,
++				&group->wlr_group->keyboard.modifiers);
++	} else {
++		wlr_seat_set_keyboard(seat, &group->wlr_group->keyboard);
++		/* Send modifiers to the client. */
++		wlr_seat_keyboard_notify_modifiers(seat,
++				&group->wlr_group->keyboard.modifiers);
++	}
+ 
+ 	/* Check for layout group change (e.g., from Alt+Shift toggle) */
+ 	current_group = xkb_state_serialize_layout(
+@@ -3002,6 +3025,9 @@ virtualkeyboard(struct wl_listener *listener, void *data)
+ 	struct wlr_virtual_keyboard_v1 *kb = data;
+ 	/* virtual keyboards shouldn't share keyboard group */
+ 	KeyboardGroup *group = createkeyboardgroup();
++	/* Recorded so an input method's own virtual keyboard can be told apart
++	 * from a real one when routing keys to its grab (input_method.c) */
++	group->virtual_keyboard = kb;
+ 	/* Set the keymap to match the group keymap */
+ 	wlr_keyboard_set_keymap(&kb->keyboard, group->wlr_group->keyboard.keymap);
+ 	LISTEN(&kb->keyboard.base.events.destroy, &group->destroy, destroykeyboardgroup);
+diff --git a/input_method.c b/input_method.c
+new file mode 100644
+index 0000000..901bac7
+--- /dev/null
++++ b/input_method.c
+@@ -0,0 +1,673 @@
++/*
++ * input_method.c - text-input-v3 / input-method-v2 relay for somewm
++ *
++ * See input_method.h for the design. Adapted from sway/input/text_input.c.
++ */
++#include <signal.h>
++#include <stdlib.h>
++#include <sys/wait.h>
++#include <wayland-server-core.h>
++#include <wlr/types/wlr_compositor.h>
++#include <wlr/types/wlr_fractional_scale_v1.h>
++#include <wlr/types/wlr_input_method_v2.h>
++#include <wlr/types/wlr_keyboard.h>
++#include <wlr/types/wlr_layer_shell_v1.h>
++#include <wlr/types/wlr_output_layout.h>
++#include <wlr/types/wlr_seat.h>
++#include <wlr/types/wlr_text_input_v3.h>
++#include <wlr/types/wlr_virtual_keyboard_v1.h>
++#include <wlr/types/wlr_xdg_shell.h>
++#include <wlr/util/box.h>
++#ifdef XWAYLAND
++#include <wlr/xwayland.h>
++#endif
++
++#include "somewm.h"
++#include "client.h"
++#include "input_method.h"
++#include "objects/client.h"
++#include "common/util.h"
++#include "declare.h"
++#include "window.h"
++
++InputMethodRelay im_relay;
++struct wlr_text_input_manager_v3 *text_input_mgr;
++struct wlr_input_method_manager_v2 *input_method_mgr;
++
++static void input_popup_set_focus(InputPopup *popup, struct wlr_surface *surface);
++
++static TextInput *
++relay_get_focused_text_input(void)
++{
++	TextInput *text_input;
++	wl_list_for_each(text_input, &im_relay.text_inputs, link) {
++		if (text_input->input->focused_surface)
++			return text_input;
++	}
++	return NULL;
++}
++
++static TextInput *
++relay_get_focusable_text_input(void)
++{
++	TextInput *text_input;
++	wl_list_for_each(text_input, &im_relay.text_inputs, link) {
++		if (text_input->pending_focused_surface)
++			return text_input;
++	}
++	return NULL;
++}
++
++/* Candidate windows follow the focused surface's retained node. */
++static struct node *
++popup_parent_node(struct wlr_surface *surface)
++{
++	Popup *p;
++	wl_list_for_each(p, &popups, link)
++		if (p->popup->base->surface == surface)
++			return p->node;
++	Client *c = NULL;
++	LayerSurface *l = NULL;
++	int type = toplevel_from_wlr_surface(surface, &c, &l);
++	if (type == LayerShell)
++		return l ? l->node : NULL;
++	return c ? (c->surface_node ? c->surface_node : c->node) : NULL;
++}
++
++/* Cursor coordinates remain surface-local; the declaration follows its parent. */
++static void
++constrain_popup(InputPopup *popup)
++{
++	TextInput *text_input;
++	struct wlr_box cursor_area, output_box;
++	struct wlr_output *output;
++	struct node *parent;
++	double sx, sy;
++	int parent_lx = 0, parent_ly = 0;
++	int popup_width, popup_height;
++	int x1, x2, y1, y2, x, y;
++	int available_right, available_left, available_down, available_up;
++	bool has_cursor_rect;
++
++	if (!popup->focused_surface)
++		return;
++	if (!(text_input = relay_get_focused_text_input()))
++		return;
++
++	parent = popup_parent_node(popup->focused_surface);
++	if (!parent)
++		return;
++	struct node *node = node_by_id(popup->node_id);
++	if (!node) {
++		node = node_create(parent->tree, NODE_SURFACE);
++		node->owner_kind = DECLARE_KIND_INPUT_POPUP;
++		node->owner = popup;
++		popup->node_id = node->id;
++	}
++	if (node->parent != parent)
++		node_append(parent, node);
++	if (declare_surface_coords(popup->focused_surface, 0, 0, &sx, &sy)) {
++		parent_lx = -sx;
++		parent_ly = -sy;
++	}
++
++	has_cursor_rect = text_input->input->current.features
++			& WLR_TEXT_INPUT_V3_FEATURE_CURSOR_RECTANGLE;
++	if (has_cursor_rect) {
++		cursor_area = text_input->input->current.cursor_rectangle;
++	} else {
++		/* No cursor rectangle: anchor to the whole parent surface */
++		cursor_area = (struct wlr_box){
++			.x = 0, .y = 0,
++			.width = popup->focused_surface->current.width,
++			.height = popup->focused_surface->current.height,
++		};
++	}
++
++	popup_width = popup->popup_surface->surface->current.width;
++	popup_height = popup->popup_surface->surface->current.height;
++
++	/* Layout-space edges of the cursor rectangle */
++	x1 = parent_lx + cursor_area.x;
++	x2 = x1 + cursor_area.width;
++	y1 = parent_ly + cursor_area.y;
++	y2 = y1 + cursor_area.height;
++
++	/* Default: left-aligned with the cursor, below it */
++	x = x1;
++	y = y2;
++
++	output = wlr_output_layout_output_at(output_layout, x1, y1);
++	if (output) {
++		wlr_output_layout_get_box(output_layout, output, &output_box);
++
++		available_right = output_box.x + output_box.width - x1;
++		available_left = x2 - output_box.x;
++		if (available_right < popup_width && available_left > available_right)
++			x = x2 - popup_width;
++
++		available_down = output_box.y + output_box.height - y2;
++		available_up = y1 - output_box.y;
++		if (available_down < popup_height && available_up > available_down)
++			y = y1 - popup_height;
++	}
++
++	popup->x = x - parent_lx;
++	popup->y = y - parent_ly;
++
++	if (has_cursor_rect) {
++		struct wlr_box rect = {
++			.x = x1 - x,
++			.y = y1 - y,
++			.width = cursor_area.width,
++			.height = cursor_area.height,
++		};
++		wlr_input_popup_surface_v2_send_text_input_rectangle(
++				popup->popup_surface, &rect);
++	}
++}
++
++static void
++input_popup_destroy_node(InputPopup *popup)
++{
++	struct node *node = node_by_id(popup->node_id);
++	if (node)
++		node_destroy(node);
++	popup->node_id = 0;
++	declare_mark_all_dirty();
++}
++
++static void
++handle_focused_surface_unmap(struct wl_listener *listener, void *data)
++{
++	InputPopup *popup = wl_container_of(listener, popup, focused_surface_unmap);
++	input_popup_set_focus(popup, NULL);
++}
++
++/* Keep the retained node while focus is unchanged. */
++static void
++input_popup_set_focus(InputPopup *popup, struct wlr_surface *surface)
++{
++	if (surface && surface == popup->focused_surface) {
++		constrain_popup(popup);
++		declare_mark_all_dirty();
++		return;
++	}
++
++	wl_list_remove(&popup->focused_surface_unmap.link);
++	wl_list_init(&popup->focused_surface_unmap.link);
++
++	input_popup_destroy_node(popup);
++	popup->focused_surface = NULL;
++
++	if (!surface || !popup->popup_surface->surface->mapped)
++		return;
++
++	popup->focused_surface = surface;
++	wl_signal_add(&surface->events.unmap, &popup->focused_surface_unmap);
++
++	constrain_popup(popup);
++	declare_mark_all_dirty();
++}
++
++static void
++input_popup_update_focus(InputPopup *popup)
++{
++	TextInput *text_input = relay_get_focused_text_input();
++	input_popup_set_focus(popup,
++			text_input ? text_input->input->focused_surface : NULL);
++}
++
++static void
++handle_popup_surface_map(struct wl_listener *listener, void *data)
++{
++	InputPopup *popup = wl_container_of(listener, popup, surface_map);
++	input_popup_update_focus(popup);
++}
++
++static void
++handle_popup_surface_unmap(struct wl_listener *listener, void *data)
++{
++	InputPopup *popup = wl_container_of(listener, popup, surface_unmap);
++	input_popup_set_focus(popup, NULL);
++}
++
++static void
++handle_popup_surface_commit(struct wl_listener *listener, void *data)
++{
++	InputPopup *popup = wl_container_of(listener, popup, surface_commit);
++	constrain_popup(popup);
++	declare_mark_all_dirty();
++}
++
++static void
++handle_popup_destroy(struct wl_listener *listener, void *data)
++{
++	InputPopup *popup = wl_container_of(listener, popup, destroy);
++
++	input_popup_destroy_node(popup);
++	wl_list_remove(&popup->focused_surface_unmap.link);
++	wl_list_remove(&popup->surface_commit.link);
++	wl_list_remove(&popup->surface_map.link);
++	wl_list_remove(&popup->surface_unmap.link);
++	wl_list_remove(&popup->destroy.link);
++	wl_list_remove(&popup->link);
++	free(popup);
++}
++
++static void
++handle_im_new_popup_surface(struct wl_listener *listener, void *data)
++{
++	struct wlr_input_popup_surface_v2 *popup_surface = data;
++	InputPopup *popup = ecalloc(1, sizeof(*popup));
++
++	popup->popup_surface = popup_surface;
++	popup_surface->data = popup;
++
++	LISTEN(&popup_surface->events.destroy, &popup->destroy, handle_popup_destroy);
++	LISTEN(&popup_surface->surface->events.commit, &popup->surface_commit,
++			handle_popup_surface_commit);
++	LISTEN(&popup_surface->surface->events.map, &popup->surface_map,
++			handle_popup_surface_map);
++	LISTEN(&popup_surface->surface->events.unmap, &popup->surface_unmap,
++			handle_popup_surface_unmap);
++
++	popup->focused_surface_unmap.notify = handle_focused_surface_unmap;
++	wl_list_init(&popup->focused_surface_unmap.link);
++
++	wl_list_insert(&im_relay.popups, &popup->link);
++	input_popup_update_focus(popup);
++}
++
++/* Forward the text-input's current state to the input method. */
++static void
++relay_send_im_state(struct wlr_text_input_v3 *input)
++{
++	struct wlr_input_method_v2 *input_method = im_relay.input_method;
++	TextInput *text_input;
++	InputPopup *popup;
++
++	if (!input_method) {
++		log_debug("input-method: sending state but no input method bound");
++		return;
++	}
++
++	if (input->active_features & WLR_TEXT_INPUT_V3_FEATURE_SURROUNDING_TEXT)
++		wlr_input_method_v2_send_surrounding_text(input_method,
++				input->current.surrounding.text,
++				input->current.surrounding.cursor,
++				input->current.surrounding.anchor);
++
++	wlr_input_method_v2_send_text_change_cause(input_method,
++			input->current.text_change_cause);
++
++	if (input->active_features & WLR_TEXT_INPUT_V3_FEATURE_CONTENT_TYPE)
++		wlr_input_method_v2_send_content_type(input_method,
++				input->current.content_type.hint,
++				input->current.content_type.purpose);
++
++	text_input = relay_get_focused_text_input();
++	wl_list_for_each(popup, &im_relay.popups, link)
++		input_popup_set_focus(popup,
++				text_input ? text_input->input->focused_surface : NULL);
++
++	wlr_input_method_v2_send_done(input_method);
++}
++
++static void
++relay_disable_text_input(TextInput *text_input)
++{
++	if (!im_relay.input_method) {
++		log_debug("input-method: disabling text input but no input method bound");
++		return;
++	}
++	wlr_input_method_v2_send_deactivate(im_relay.input_method);
++	relay_send_im_state(text_input->input);
++}
++
++/* Deliver the input method's committed state back to the focused text-input. */
++static void
++handle_im_commit(struct wl_listener *listener, void *data)
++{
++	struct wlr_input_method_v2 *input_method = im_relay.input_method;
++	TextInput *text_input = relay_get_focused_text_input();
++
++	if (!text_input)
++		return;
++
++	if (input_method->current.preedit.text)
++		wlr_text_input_v3_send_preedit_string(text_input->input,
++				input_method->current.preedit.text,
++				input_method->current.preedit.cursor_begin,
++				input_method->current.preedit.cursor_end);
++
++	if (input_method->current.commit_text)
++		wlr_text_input_v3_send_commit_string(text_input->input,
++				input_method->current.commit_text);
++
++	if (input_method->current.delete.before_length
++			|| input_method->current.delete.after_length)
++		wlr_text_input_v3_send_delete_surrounding_text(text_input->input,
++				input_method->current.delete.before_length,
++				input_method->current.delete.after_length);
++
++	wlr_text_input_v3_send_done(text_input->input);
++}
++
++static void
++handle_im_keyboard_grab_destroy(struct wl_listener *listener, void *data)
++{
++	/* wlroots emits this signal with NULL data, despite wlr_input_method_v2.h
++	 * annotating it "struct wlr_input_method_keyboard_grab_v2". Take the grab
++	 * from the input method instead; the input method itself may already be
++	 * gone if the grab is being torn down as part of its destruction. */
++	struct wlr_input_method_keyboard_grab_v2 *keyboard_grab =
++			im_relay.input_method ? im_relay.input_method->keyboard_grab : NULL;
++
++	wl_list_remove(&im_relay.im_keyboard_grab_destroy.link);
++	wl_list_init(&im_relay.im_keyboard_grab_destroy.link);
++
++	/* Hand the modifier state back to the client that lost it to the grab */
++	if (keyboard_grab && keyboard_grab->keyboard) {
++		wlr_seat_set_keyboard(seat, keyboard_grab->keyboard);
++		wlr_seat_keyboard_notify_modifiers(seat,
++				&keyboard_grab->keyboard->modifiers);
++	}
++}
++
++static void
++handle_im_grab_keyboard(struct wl_listener *listener, void *data)
++{
++	struct wlr_input_method_keyboard_grab_v2 *keyboard_grab = data;
++
++	wlr_input_method_keyboard_grab_v2_set_keyboard(keyboard_grab,
++			wlr_seat_get_keyboard(seat));
++
++	LISTEN(&keyboard_grab->events.destroy, &im_relay.im_keyboard_grab_destroy,
++			handle_im_keyboard_grab_destroy);
++}
++
++static void
++text_input_set_pending_focused_surface(TextInput *text_input,
++		struct wlr_surface *surface)
++{
++	wl_list_remove(&text_input->pending_focused_surface_destroy.link);
++	text_input->pending_focused_surface = surface;
++
++	if (surface)
++		wl_signal_add(&surface->events.destroy,
++				&text_input->pending_focused_surface_destroy);
++	else
++		wl_list_init(&text_input->pending_focused_surface_destroy.link);
++}
++
++static void
++handle_im_destroy(struct wl_listener *listener, void *data)
++{
++	TextInput *text_input;
++
++	wl_list_remove(&im_relay.im_commit.link);
++	wl_list_remove(&im_relay.im_grab_keyboard.link);
++	wl_list_remove(&im_relay.im_new_popup_surface.link);
++	wl_list_remove(&im_relay.im_destroy.link);
++	im_relay.input_method = NULL;
++
++	if ((text_input = relay_get_focused_text_input())) {
++		/* Keyboard focus is unchanged, so hold on to the surface in case an
++		 * input method comes back */
++		text_input_set_pending_focused_surface(text_input,
++				text_input->input->focused_surface);
++		wlr_text_input_v3_send_leave(text_input->input);
++	}
++}
++
++static void
++text_input_send_enter(TextInput *text_input, struct wlr_surface *surface)
++{
++	InputPopup *popup;
++
++	wlr_text_input_v3_send_enter(text_input->input, surface);
++	wl_list_for_each(popup, &im_relay.popups, link)
++		input_popup_set_focus(popup, surface);
++}
++
++static void
++handle_text_input_enable(struct wl_listener *listener, void *data)
++{
++	TextInput *text_input = wl_container_of(listener, text_input, enable);
++
++	if (!text_input->input->focused_surface) {
++		log_debug("input-method: text input enabled but no longer focused");
++		return;
++	}
++	if (!im_relay.input_method) {
++		log_debug("input-method: text input enabled but no input method bound");
++		return;
++	}
++	wlr_input_method_v2_send_activate(im_relay.input_method);
++	relay_send_im_state(text_input->input);
++}
++
++static void
++handle_text_input_commit(struct wl_listener *listener, void *data)
++{
++	TextInput *text_input = wl_container_of(listener, text_input, commit);
++
++	if (!text_input->input->focused_surface) {
++		log_debug("input-method: unfocused text input tried to commit");
++		return;
++	}
++	if (!text_input->input->current_enabled) {
++		log_debug("input-method: inactive text input tried to commit");
++		return;
++	}
++	if (!im_relay.input_method) {
++		log_debug("input-method: text input committed but no input method bound");
++		return;
++	}
++	relay_send_im_state(text_input->input);
++}
++
++static void
++handle_text_input_disable(struct wl_listener *listener, void *data)
++{
++	TextInput *text_input = wl_container_of(listener, text_input, disable);
++
++	if (!text_input->input->focused_surface) {
++		log_debug("input-method: text input disabled but no longer focused");
++		return;
++	}
++	relay_disable_text_input(text_input);
++}
++
++static void
++handle_text_input_destroy(struct wl_listener *listener, void *data)
++{
++	TextInput *text_input = wl_container_of(listener, text_input, destroy);
++
++	if (text_input->input->current_enabled)
++		relay_disable_text_input(text_input);
++
++	/* Also unlinks pending_focused_surface_destroy */
++	text_input_set_pending_focused_surface(text_input, NULL);
++	wl_list_remove(&text_input->enable.link);
++	wl_list_remove(&text_input->commit.link);
++	wl_list_remove(&text_input->disable.link);
++	wl_list_remove(&text_input->destroy.link);
++	wl_list_remove(&text_input->link);
++	free(text_input);
++}
++
++static void
++handle_pending_focused_surface_destroy(struct wl_listener *listener, void *data)
++{
++	TextInput *text_input = wl_container_of(listener, text_input,
++			pending_focused_surface_destroy);
++
++	text_input->pending_focused_surface = NULL;
++	wl_list_remove(&text_input->pending_focused_surface_destroy.link);
++	wl_list_init(&text_input->pending_focused_surface_destroy.link);
++}
++
++static void
++relay_handle_new_text_input(struct wl_listener *listener, void *data)
++{
++	struct wlr_text_input_v3 *wlr_text_input = data;
++	TextInput *text_input;
++
++	if (wlr_text_input->seat != seat)
++		return;
++
++	text_input = ecalloc(1, sizeof(*text_input));
++	text_input->input = wlr_text_input;
++	wl_list_insert(&im_relay.text_inputs, &text_input->link);
++
++	LISTEN(&wlr_text_input->events.enable, &text_input->enable,
++			handle_text_input_enable);
++	LISTEN(&wlr_text_input->events.commit, &text_input->commit,
++			handle_text_input_commit);
++	LISTEN(&wlr_text_input->events.disable, &text_input->disable,
++			handle_text_input_disable);
++	LISTEN(&wlr_text_input->events.destroy, &text_input->destroy,
++			handle_text_input_destroy);
++
++	text_input->pending_focused_surface_destroy.notify =
++			handle_pending_focused_surface_destroy;
++	wl_list_init(&text_input->pending_focused_surface_destroy.link);
++}
++
++static void
++relay_handle_new_input_method(struct wl_listener *listener, void *data)
++{
++	struct wlr_input_method_v2 *input_method = data;
++	TextInput *text_input;
++
++	if (input_method->seat != seat)
++		return;
++
++	if (im_relay.input_method) {
++		log_info("input-method: refusing a second input method on the seat");
++		wlr_input_method_v2_send_unavailable(input_method);
++		return;
++	}
++
++	im_relay.input_method = input_method;
++	LISTEN(&input_method->events.commit, &im_relay.im_commit, handle_im_commit);
++	LISTEN(&input_method->events.grab_keyboard, &im_relay.im_grab_keyboard,
++			handle_im_grab_keyboard);
++	LISTEN(&input_method->events.new_popup_surface,
++			&im_relay.im_new_popup_surface, handle_im_new_popup_surface);
++	LISTEN(&input_method->events.destroy, &im_relay.im_destroy, handle_im_destroy);
++
++	/* A text-input may have been waiting for an input method to appear */
++	if ((text_input = relay_get_focusable_text_input())) {
++		text_input_send_enter(text_input, text_input->pending_focused_surface);
++		text_input_set_pending_focused_surface(text_input, NULL);
++	}
++}
++
++/* Track keyboard focus for every path that sets it. somewm calls
++ * wlr_seat_keyboard_notify_enter() from focus.c, window.c, somewm_api.c,
++ * client.h and objects/client.c, so hook the seat's own signal rather than
++ * each of those sites. */
++static void
++relay_handle_seat_focus_change(struct wl_listener *listener, void *data)
++{
++	struct wlr_seat_keyboard_focus_change_event *event = data;
++	struct wlr_surface *surface = event->new_surface;
++	TextInput *text_input;
++
++	wl_list_for_each(text_input, &im_relay.text_inputs, link) {
++		if (text_input->pending_focused_surface) {
++			if (surface != text_input->pending_focused_surface)
++				text_input_set_pending_focused_surface(text_input, NULL);
++		} else if (text_input->input->focused_surface) {
++			if (surface == text_input->input->focused_surface)
++				continue;
++			wlr_text_input_v3_send_leave(text_input->input);
++			relay_disable_text_input(text_input);
++		}
++
++		if (surface && wl_resource_get_client(text_input->input->resource)
++				== wl_resource_get_client(surface->resource)) {
++			if (im_relay.input_method)
++				text_input_send_enter(text_input, surface);
++			else
++				text_input_set_pending_focused_surface(text_input, surface);
++		}
++	}
++}
++
++static void
++relay_finish_text_input_manager(struct wl_listener *listener, void *data)
++{
++	wl_list_remove(&im_relay.new_text_input.link);
++	wl_list_remove(&im_relay.text_input_manager_destroy.link);
++	wl_list_init(&im_relay.new_text_input.link);
++	wl_list_init(&im_relay.text_input_manager_destroy.link);
++	text_input_mgr = NULL;
++}
++
++static void
++relay_finish_input_method_manager(struct wl_listener *listener, void *data)
++{
++	wl_list_remove(&im_relay.new_input_method.link);
++	wl_list_remove(&im_relay.input_method_manager_destroy.link);
++	wl_list_init(&im_relay.new_input_method.link);
++	wl_list_init(&im_relay.input_method_manager_destroy.link);
++	input_method_mgr = NULL;
++}
++
++struct wlr_input_method_keyboard_grab_v2 *
++input_method_get_keyboard_grab(KeyboardGroup *group)
++{
++	struct wlr_input_method_v2 *input_method = im_relay.input_method;
++
++	if (!input_method || !input_method->keyboard_grab)
++		return NULL;
++
++	/* Never route the input method's own virtual keyboard back into it:
++	 * somewm gives each virtual keyboard its own group, so the originating
++	 * client is recorded on the group. */
++	if (group->virtual_keyboard
++			&& wl_resource_get_client(group->virtual_keyboard->resource)
++			== wl_resource_get_client(input_method->keyboard_grab->resource))
++		return NULL;
++
++	return input_method->keyboard_grab;
++}
++
++void
++input_method_relay_init(void)
++{
++	wl_list_init(&im_relay.text_inputs);
++	wl_list_init(&im_relay.popups);
++	wl_list_init(&im_relay.im_keyboard_grab_destroy.link);
++
++	text_input_mgr = wlr_text_input_manager_v3_create(dpy);
++	input_method_mgr = wlr_input_method_manager_v2_create(dpy);
++
++	LISTEN(&text_input_mgr->events.new_text_input,
++			&im_relay.new_text_input, relay_handle_new_text_input);
++	LISTEN(&text_input_mgr->events.destroy,
++			&im_relay.text_input_manager_destroy, relay_finish_text_input_manager);
++
++	LISTEN(&input_method_mgr->events.new_input_method,
++			&im_relay.new_input_method, relay_handle_new_input_method);
++	LISTEN(&input_method_mgr->events.destroy,
++			&im_relay.input_method_manager_destroy,
++			relay_finish_input_method_manager);
++
++	LISTEN(&seat->keyboard_state.events.focus_change,
++			&im_relay.seat_focus_change, relay_handle_seat_focus_change);
++}
++
++void
++input_method_relay_finish(void)
++{
++	wl_list_remove(&im_relay.seat_focus_change.link);
++	if (text_input_mgr)
++		relay_finish_text_input_manager(NULL, NULL);
++	if (input_method_mgr)
++		relay_finish_input_method_manager(NULL, NULL);
++}
+diff --git a/input_method.h b/input_method.h
+new file mode 100644
+index 0000000..d6b1dcc
+--- /dev/null
++++ b/input_method.h
+@@ -0,0 +1,101 @@
++/*
++ * input_method.h - text-input-v3 / input-method-v2 relay for somewm
++ *
++ * The relay manages the relationship between the text-input and input-method
++ * interfaces on somewm's seat. Any number of text-input objects may be bound,
++ * but at most one is focused (receiving events) at a time; at most one
++ * input-method may be bound. When both sides are present and focused, the
++ * relay passes messages between them.
++ *
++ * Text input focus is a subset of keyboard focus: a focused text-input implies
++ * wl_keyboard sent an enter, but keyboard focus does not imply text input
++ * focus. Focus is tracked off seat->keyboard_state.events.focus_change rather
++ * than from focusclient() and friends, since somewm sets keyboard focus from a
++ * dozen call sites across focus.c, window.c, somewm_api.c and objects/client.c.
++ *
++ * Modelled on sway's sway/input/text_input.c, adapted for somewm's single seat,
++ * keyboard groups, and retained popup nodes.
++ */
++
++#ifndef SOMEWM_INPUT_METHOD_H
++#define SOMEWM_INPUT_METHOD_H
++
++#include <wayland-server-core.h>
++#include <wlr/types/wlr_input_method_v2.h>
++#include <wlr/types/wlr_text_input_v3.h>
++
++#include "somewm_types.h"
++
++/* One text-input object bound by a client. */
++typedef struct {
++	struct wlr_text_input_v3 *input;
++	/* Surface that holds seat focus, stored for when the text-input cannot be
++	 * sent an enter immediately - e.g. no input method is running yet. Cleared
++	 * once the text-input has been entered. */
++	struct wlr_surface *pending_focused_surface;
++
++	struct wl_list link; /* InputMethodRelay.text_inputs */
++
++	struct wl_listener pending_focused_surface_destroy;
++	struct wl_listener enable;
++	struct wl_listener commit;
++	struct wl_listener disable;
++	struct wl_listener destroy;
++} TextInput;
++
++/* One candidate/preedit popup surface owned by the input method. */
++typedef struct {
++	uint32_t node_id;
++	int x, y; /* Surface-local candidate window position. */
++	void *render_owner;
++	struct wlr_input_popup_surface_v2 *popup_surface;
++	struct wlr_surface *focused_surface;
++
++	struct wl_list link; /* InputMethodRelay.popups */
++
++	struct wl_listener destroy;
++	struct wl_listener surface_commit;
++	struct wl_listener surface_map;
++	struct wl_listener surface_unmap;
++	struct wl_listener focused_surface_unmap;
++} InputPopup;
++
++typedef struct {
++	struct wl_list text_inputs; /* TextInput.link */
++	struct wl_list popups;      /* InputPopup.link */
++	struct wlr_input_method_v2 *input_method; /* may be NULL */
++
++	struct wl_listener new_text_input;
++	struct wl_listener text_input_manager_destroy;
++	struct wl_listener new_input_method;
++	struct wl_listener input_method_manager_destroy;
++
++	struct wl_listener im_commit;
++	struct wl_listener im_grab_keyboard;
++	struct wl_listener im_new_popup_surface;
++	struct wl_listener im_destroy;
++	struct wl_listener im_keyboard_grab_destroy;
++
++	struct wl_listener seat_focus_change;
++} InputMethodRelay;
++
++extern InputMethodRelay im_relay;
++extern struct wlr_text_input_manager_v3 *text_input_mgr;
++extern struct wlr_input_method_manager_v2 *input_method_mgr;
++
++/* Called from setup() after the seat exists. Creates both managers and wires
++ * the relay to them and to seat keyboard focus changes. */
++void input_method_relay_init(void);
++
++/* Called from cleanup() before the display is destroyed. */
++void input_method_relay_finish(void);
++
++/* Returns the input method's keyboard grab if this keyboard group's events
++ * should be routed to the input method instead of the focused client, or NULL
++ * if they should go to the client as usual. Returns NULL for the input
++ * method's own virtual keyboard, which would otherwise loop events back into
++ * the IME that generated them. */
++struct wlr_input_method_keyboard_grab_v2 *input_method_get_keyboard_grab(
++		KeyboardGroup *group);
++
++#endif /* SOMEWM_INPUT_METHOD_H */
+diff --git a/meson.build b/meson.build
+index 9ea35f9..23ff9a4 100644
+--- a/meson.build
++++ b/meson.build
+@@ -454,6 +454,7 @@ somewm_sources = [
+   'declare.c',
+   'widget.c',
+   'input.c',
++  'input_method.c',
+   'window.c',
+   'focus.c',
+   'event_queue.c',
+diff --git a/node.h b/node.h
+index 2f08a33..3b9d80a 100644
+--- a/node.h
++++ b/node.h
+@@ -37,6 +37,7 @@ enum declare_kind {
+ 	DECLARE_KIND_CURSOR,
+ 	DECLARE_KIND_SCREEN,
+ 	DECLARE_KIND_UI_BOX,
++	DECLARE_KIND_INPUT_POPUP,
+ };
+ 
+ enum node_kind {
+diff --git a/somewm.c b/somewm.c
+index 66db1be..c880f76 100644
+--- a/somewm.c
++++ b/somewm.c
+@@ -95,6 +95,7 @@
+ #include "paint.h"
+ #include <wlr/render/gles2.h>
+ #include "input.h"
++#include "input_method.h"
+ #include "window.h"
+ #include "declare.h"
+ #include "focus.h"
+@@ -301,6 +302,7 @@ cleanuplisteners(void)
+ 	 * immediately before wlr_backend_destroy() to satisfy wlroots
+ 	 * assertions that require all backend listeners to be present until
+ 	 * backend destruction. */
++	input_method_relay_finish();
+ 	wl_list_remove(&new_virtual_keyboard.link);
+ 	wl_list_remove(&new_virtual_pointer.link);
+ 	wl_list_remove(&new_pointer_constraint.link);
+@@ -973,6 +975,10 @@ setup(void)
+ 	wl_signal_add(&seat->events.start_drag, &start_drag);
+ 	tablet_v2_mgr = wlr_tablet_v2_create(dpy);
+ 
++	/* text-input-v3 and input-method-v2. Must follow seat creation: the relay
++	 * listens on seat->keyboard_state.events.focus_change. */
++	input_method_relay_init();
++
+ 	/* Initialize runtime configuration with C defaults (before Lua loads).
+ 	 * These defaults provide sane fallbacks if rc.lua doesn't set values.
+ 	 * Lua can override any of these via beautiful.* or awesome.* properties.
+diff --git a/somewm_types.h b/somewm_types.h
+index e732054..21fd58e 100644
+--- a/somewm_types.h
++++ b/somewm_types.h
+@@ -62,6 +62,7 @@ typedef struct client_t client_t;  /* AwesomeWM client struct */
+ typedef client_t Client;  /* AwesomeWM client_t is now the primary Client type */
+ typedef struct Tag Tag;
+ typedef struct output_t output_t;  /* Lua output object */
++struct wlr_virtual_keyboard_v1;
+ 
+ /* Legacy Arg type - used by some Lua API wrapper functions
+  * TODO: Remove this once somewm_api.c is refactored to not use Arg-based functions
+@@ -121,6 +122,8 @@ struct Monitor {
+ /* KeyboardGroup structure */
+ typedef struct {
+ 	struct wlr_keyboard_group *wlr_group;
++	/* Distinguishes the IME's injected keys from physical keyboard events. */
++	struct wlr_virtual_keyboard_v1 *virtual_keyboard;
+ 
+ 	int nsyms;
+ 	const xkb_keysym_t *keysyms; /* invalid if nsyms == 0 */
+diff --git a/window.c b/window.c
+index d2e159e..f59ffd1 100644
+--- a/window.c
++++ b/window.c
+@@ -34,6 +34,7 @@
+ #include "monitor.h"
+ #include "protocols.h"
+ #include "input.h"
++#include "input_method.h"
+ #include "globalconf.h"
+ #include "client.h"
+ #include "common/luaobject.h"
+@@ -1309,6 +1310,10 @@ handle_window(uint64_t handle, struct wlr_surface **surface_root, void ***owner)
+ 		*surface_root = ((Popup *)obj)->popup->base->surface;
+ 		*owner = &((Popup *)obj)->render_owner;
+ 		return true;
++	case DECLARE_KIND_INPUT_POPUP:
++		*surface_root = ((InputPopup *)obj)->popup_surface->surface;
++		*owner = &((InputPopup *)obj)->render_owner;
++		return true;
+ 	case DECLARE_KIND_LOCK: {
+ 		struct wlr_session_lock_surface_v1 *ls = obj;
+ 
