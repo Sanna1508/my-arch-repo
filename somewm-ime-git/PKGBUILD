@@ -66,7 +66,7 @@ optdepends=(
   'xorg-xwayland: X11 application support'
 )
 provides=('somewm')
-conflicts=('somewm')
+conflicts=('somewm,somewm-git')
 # PR #766, adapted to main's retained renderer.
 source=(
   "${pkgname}::git+https://github.com/trip-zip/somewm.git#branch=main"
