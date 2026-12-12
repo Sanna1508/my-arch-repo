@@ -26,5 +26,4 @@ btop-git
 nvim-lazy
 soulseekqt
 universal-android-debloater
-youtube-tui-git
 local:somewm-ime-git
