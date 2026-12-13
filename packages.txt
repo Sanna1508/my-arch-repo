@@ -26,3 +26,4 @@ nvim-lazy
 soulseekqt
 universal-android-debloater
 local:somewm-ime-git
+qownnotes
