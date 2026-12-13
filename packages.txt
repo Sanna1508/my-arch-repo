@@ -8,7 +8,6 @@ teamviewer
 hw-probe
 elyprismlauncher-bin
 millennium-bin
-bibata-cursor-theme-bin
 local:ghostline
 somewm-git
 lua-lgi-git
