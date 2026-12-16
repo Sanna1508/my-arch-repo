@@ -1,7 +1,6 @@
 #####
 # AUR packages
 catppuccin-fcitx5-git
-catppuccin-whiskers-bin
 fcitx5-lotus-git
 localsend
 teamviewer
@@ -11,7 +10,6 @@ millennium-bin
 local:ghostline
 somewm-git
 lua-lgi-git
-fastcompmgr
 awesome-git
 local:cairo-xml
 darkly
