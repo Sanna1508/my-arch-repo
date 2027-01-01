@@ -1,4 +1,4 @@
-# Maintainer:  Adam Mlady <adam.mlady@elevated.ovh>
+# Maintainer:  Adam Mlady <adam.mlady@elevated.red>
 
 pkgname="millennium-bin"
 pkgdesc="Open-source modding framework for creating and managing Steam Client themes and plugins"
@@ -18,7 +18,7 @@ pkgrel=1
 # }
 # _pkgver="$(pkgver)"
 
-pkgver=3.10.0
+pkgver=3.11.0_beta.1
 
 url="https://github.com/SteamClientHomebrew/Millennium"
 arch=('x86_64')
@@ -47,11 +47,7 @@ verify() {
 
 package() {
   install -Dm644 "${srcdir}/LICENSE.md" "${pkgdir}/usr/share/licenses/millennium/LICENSE.md"
+  # Everything the release ships, so that files added upstream are not left out
   install -d "${pkgdir}/usr/lib/millennium"
-  install -m755 "${srcdir}/usr/lib/millennium/libmillennium_bootstrap_hhx64.so" "${pkgdir}/usr/lib/millennium/"
-  install -m755 "${srcdir}/usr/lib/millennium/libmillennium_bootstrap_x86.so" "${pkgdir}/usr/lib/millennium/"
-  install -m755 "${srcdir}/usr/lib/millennium/libmillennium_hhx64.so" "${pkgdir}/usr/lib/millennium/"
-  install -m755 "${srcdir}/usr/lib/millennium/libmillennium_luavm_x86" "${pkgdir}/usr/lib/millennium/"
-  install -m755 "${srcdir}/usr/lib/millennium/libmillennium_pvs64" "${pkgdir}/usr/lib/millennium/"
-  install -m755 "${srcdir}/usr/lib/millennium/libmillennium_x86.so" "${pkgdir}/usr/lib/millennium/"
+  install -m755 "${srcdir}"/usr/lib/millennium/* "${pkgdir}/usr/lib/millennium/"
 }
